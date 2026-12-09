@@ -39,6 +39,7 @@ AI agents working in this repository should read [AGENTS.md](AGENTS.md) first.
 | Guide | Status | Last verified |
 |---|---|---|
 | [Run OpenCode on local models with llama.cpp on an AMD GPU (Ubuntu)](opencode-llamacpp-local-models/) | `working` | 2026-11-07 |
+| [Stop Cycles animation flicker with multi-frame temporal denoising (Blender 5.3, Linux, any GPU)](blender-cycles-temporal-denoise/) | `working` | 2026-12-08 |
 
 ## License
 
