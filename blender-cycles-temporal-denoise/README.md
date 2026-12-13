@@ -2,8 +2,8 @@
 title: "Stop Cycles animation flicker with multi-frame temporal denoising (Blender 5.3, Linux, any GPU)"
 description: "Average each Cycles frame's noisy image with its motion-compensated neighbours before Open Image Denoise, using Blender's own bundled Python and no add-ons, to remove the boiling that single-frame denoising leaves in animations."
 status: working
-status_note: "Every step was run: the denoiser, scoring and encode on a production film's EXRs, and the command-line render end to end on a small test scene. The Blender-window alternatives in Steps 6 and 8 were not run in the exact form given."
-last_verified: 2026-12-08
+status_note: "Every step was run: the denoiser (with the firefly step), scoring and encode on a production film's EXRs, and the command-line render end to end on a small test scene. The Blender-window alternatives in Steps 6 and 8 were not run in the exact form given."
+last_verified: 2026-12-13
 tested_on:
   - "Ubuntu 26.10"
   - "Blender 5.3.0 (snap, revision 7998), Cycles on HIP with HIP-RT"
@@ -18,7 +18,7 @@ tags: [blender, cycles, denoising, oidn, temporal, flicker, animation, openexr, 
 
 **Goal:** Remove the "boiling" that Cycles animations show after denoising. Open Image Denoise (OIDN) works one frame at a time, so the noise it leaves (soft blotches, most visible in volumes such as clouds and mist) changes every frame. Still frames look clean, but in motion the image crawls. Blender's only temporal denoiser (`denoise_animation`) needs an NVIDIA GPU with OptiX, and OIDN 3, which adds temporal denoising, is not released yet.
 
-**End state:** A script turns your render's multilayer EXRs into finished PNG frames (or linear EXRs). Each frame is the average of itself and its two neighbours on each side, warped onto it with Cycles' own Vector pass, with pixels rejected where depth or normals disagree, then denoised with the same OIDN that Blender uses. On a cloud-heavy test shot this was 2.3 times steadier than single-frame denoising.
+**End state:** A script turns your render's multilayer EXRs into finished PNG frames (or linear EXRs). Each frame is the average of itself and its two neighbours on each side, warped onto it with Cycles' own Vector pass, with pixels rejected where depth or normals disagree and fireflies limited, then denoised with the same OIDN that Blender uses. On a cloud-heavy test shot this was 2.3 times steadier than single-frame denoising.
 
 **Time:** about 30 minutes of setup, plus render time, plus about 1.5 s a frame at 854×480 or 8.5 s a frame at 1920×1080 for the denoise on an 8-core CPU. **Difficulty:** intermediate.
 
@@ -150,6 +150,7 @@ Options:
 |---|---|
 | `--radius 2` | Neighbours on each side (default 2, so 5 frames in all). |
 | `--method B0` | OIDN on each frame alone, the single-frame result, for comparison in Step 9. |
+| `--firefly 4` | Before averaging, limit each frame's sample to 4 times the median brightness of the frames that see the same surface (default 4; `--firefly 0` turns it off). See "The firefly step" below. |
 | `--exclude-groups a,b` | Light groups kept out of the average (Step 8). |
 | `--linear` | Write scene-linear 32-bit EXRs (no exposure or view transform) instead of 8-bit PNGs, for grading elsewhere. |
 | `--threads N` | Threads for OIDN (default: all). Leave some free when Blender is rendering on the same machine. |
@@ -158,6 +159,14 @@ Options:
 **Check:** Each frame prints one line like `descent f4400  4 neighbours, mean weight 4.91 of 5  1.4 s`, and the run ends with `done: 28 frame(s) in 46 s -> <OUT_DIR>`. The **mean weight** is how many of the 5 frames were used on average. Near 5 means the neighbours lined up. A low value (under about 3.5) means many pixels were rejected, as in fast motion, and those pixels fall back to single-frame noise.
 
 **If it fails:** see Troubleshooting, under `RuntimeError: missing pass(es) in <FILE>: ViewLayer.Vector` and `OSError: <PATH>/libOpenImageDenoise.so.2: cannot open shared object file`.
+
+#### The firefly step
+
+A firefly is a single pixel that one frame's samples made far brighter than the surface really is: a rare, very bright light path, most often on rough surfaces. Single-frame denoising shows it in one frame. Averaging spreads it over all five frames of the window, and OIDN then smears it into a soft blob that blinks on and off from frame to frame. In the production film these blinking spots were the most visible flicker left after averaging, on roofs and greenhouses seen from far away: about 55 to 190 pixels a frame were 10 times or more their denoised value, and one roof dome got a pixel of 93,000 to 155,000 (the area around it was about 20) in about every second frame.
+
+The firefly step runs before the average. For each pixel, it takes the median brightness of the frames whose warped pixel sees the same surface (depth and normal agree), and scales any frame's sample down to at most 4 times that median, keeping its hue. A highlight that is really there shows in most of the frames, sets the median, and stays. A spike that comes and goes is limited. Where fewer than 3 frames agree (occlusion, the ends of a shot), the reference is the current frame's own 3×3 median instead.
+
+It changes very little else. On the production film it changed 0.03–0.14% of pixels by more than 10 levels (out of 255), all on the blobs, and made frames 0.3–0.8% darker overall.
 
 ### Step 8: Keep flashing lights out of the average (only if the scene has them)
 
@@ -208,6 +217,8 @@ B0                                            1.280          43%    0.624
 
 A fixed-seed render denoised one frame at a time, which is what a plain Blender render gives, scored 1.031 on the same frames. If `static_frac` is under about 20%, the camera moves too much for the score to say much: judge by eye.
 
+The score works on 8×8 blocks, so it does not show fireflies (a few blinking pixels don't move a block). To see the firefly step, compare `--firefly 4` with `--firefly 0` on a shot with blinking spots and watch those spots.
+
 ### Step 10: Denoise every frame
 
 ```bash
@@ -255,7 +266,16 @@ Results on the project this was developed for:
 | Distance from a 1024-spp reference, 1920×1080, 128 spp: an interior shot / a cloud shot | 3.60 / 3.85 | 2.49 / 2.49 |
 | Temporal, 64 spp (half the render time) against single-frame at 128 spp | 3.60 / 3.85 | 3.09 / 3.12 |
 
-The last row means the temporal method at half the samples was still closer to the reference than single-frame denoising at full samples.
+The last row means the temporal method at half the samples was still closer to the reference than single-frame denoising at full samples. These four rows were measured before the firefly step was added.
+
+The firefly step (`--firefly 4` against `--firefly 0`), on the same film at 854×480, 64 spp:
+
+| Spot | Without | With |
+|---|---|---|
+| A roof dome, its brightest output pixel from frame to frame (0–255) | jumps between 130 and 248 | 124–130, brightening smoothly as the camera nears |
+| A greenhouse patch, mean level from frame to frame | pulses 112 → 117 → 112 | 111–112 |
+| Pixels changed by more than 10 levels | — | 0.03–0.14% a frame |
+| Mean brightness of the frame | — | 0.3–0.8% lower |
 
 ## What didn't work
 
@@ -274,6 +294,10 @@ This variant borrowed the variance clamp from Dresser's SIGGRAPH 2018 talk (belo
 ### Turning on the animated seed without the averaging
 
 On its own, the animated seed makes flicker worse (3.70 to 5.07 in an interior shot): each frame's noise is independent, so it changes more from frame to frame. It only helps as the input to the averaging.
+
+### A firefly limit of 2 instead of 4
+
+`--firefly 2` darkened whole frames by 1.1–2.8% (against 0.3–0.8% at 4) and removed no more of the blinking. The default stays at 4.
 
 ### Other render settings
 
@@ -366,4 +390,5 @@ Replace `<BLENDER_DIR>` with Blender's folder, for example `/snap/blender/curren
 
 ## Changelog
 
+- 2026-12-13: Added the firefly step (`--firefly`, on by default at 4) to `temporal_denoise.py`, with its measurements. Checked on 8 frames of the production film: `--firefly 4` matches the production denoiser within 1 level (out of 255), and `--firefly 0` gives exactly the previous version's output.
 - 2026-12-08: First version.
