@@ -11,6 +11,9 @@ library (nothing to install):
     --radius R          neighbours each side (default 2: 5 frames in all)
     --method M          B1 (default): average the warped noisy neighbours, then OIDN
                         B0: OIDN on each frame alone (the single-frame result, for comparison)
+    --firefly K         B1: before averaging, limit each warped sample to K times the median brightness of the samples
+                        that see the same surface (default 4; 0 turns it off). Fireflies come and go between frames;
+                        real highlights stay in most frames, set the median and are kept
     --exclude-groups G  comma-separated light groups to keep out of the average (light that changes without moving:
                         flashing or shader-animated emitters); each is denoised alone from its own frame
     --linear            write scene-linear 32-bit EXRs (no exposure or view transform) instead of 8-bit PNGs
@@ -20,9 +23,11 @@ library (nothing to install):
 For each frame t:
 1. Warp each neighbour's noisy colour onto frame t with the Vector pass, chained one frame at a time, nearest pixel.
 2. Weight each warped pixel by agreement in depth (Z pass, within 5%) and normal (cos > 0.9); off-screen -> 0.
-3. Average with frame t, then denoise with OIDN (quality HIGH, prefilter ACCURATE, as Cycles does) using frame t's
+3. Limit fireflies (--firefly): scale each sample down, hue kept, to at most K times the median luminance of the
+   samples that agree (weight > 0.5); where fewer than 3 agree, the reference is frame t's own 3x3 median.
+4. Average with frame t, then denoise with OIDN (quality HIGH, prefilter ACCURATE, as Cycles does) using frame t's
    albedo and normal.
-4. Add the compositor's effects back (Composite minus the denoised Combined of frame t), then apply the frame's
+5. Add the compositor's effects back (Composite minus the denoised Combined of frame t), then apply the frame's
    exposure and view transform from frames.json and write the PNG.
 The window never crosses a cut: it stays inside the frame's shot and shifts at the shot's ends.
 """
@@ -247,12 +252,38 @@ def _bilinear(img, x, y):
             + img[y0 + 1, x0] * (1 - fx) * fy + img[y0 + 1, x0 + 1] * fx * fy)
 
 
-def average_noisy(S, t, offsets, depth_tol=0.05, normal_min=0.9):
-    """Frame t's noisy colour averaged with its warped, weighted neighbours: (average, weight sum per pixel)."""
+LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
+
+
+def median3(img):
+    """3x3 median of a 2-D array, edges repeated."""
+    p = np.pad(img, 1, mode="edge")
+    h, w = img.shape
+    return np.median(np.stack([p[i:i + h, j:j + w] for i in range(3) for j in range(3)]), 0)
+
+
+def firefly_limit(samples, k):
+    """Fireflies are single samples far brighter than the same surface in the neighbouring frames. Scale each sample
+    (frame t's own included) down, hue kept, to at most k times the median luminance of the samples that see the same
+    surface (weight > 0.5). A real highlight shows in most frames and sets the median, so it stays. Where fewer than
+    3 samples agree (occlusion, a shot's ends), the reference is frame t's own 3x3 median instead."""
+    cols = [s for s, _ in samples]
+    lum = np.stack([s @ LUM for s in cols])
+    ok = np.stack([w > 0.5 for _, w in samples])
+    with np.errstate(invalid="ignore"):
+        ref = np.nanmedian(np.where(ok, lum, np.nan), axis=0)
+    ref = np.where(ok.sum(0) >= 3, ref, median3(lum[0]))
+    cap = k * np.maximum(ref, 1e-4)
+    return [c * np.minimum(1.0, cap / np.maximum(l, 1e-6)).astype(np.float32)[..., None] for c, l in zip(cols, lum)]
+
+
+def average_noisy(S, t, offsets, depth_tol=0.05, normal_min=0.9, firefly=4.0):
+    """Frame t's noisy colour averaged with its warped, weighted neighbours: (average, weight sum per pixel).
+    firefly: limit each sample to that many times the agreeing samples' median first (0 or None: off)."""
     c = S[t]
     pos = warp_positions(S, t, offsets)
     cinf = ~np.isfinite(c.z)
-    acc, wsum = c.temporal.copy(), np.ones((c.h, c.w), np.float32)
+    samples = [(c.temporal, np.ones((c.h, c.w), np.float32))]
     for o in offsets:
         n, (x, y) = S[t + o], pos[o]
         inb = (x >= 0) & (x <= c.w - 1) & (y >= 0) & (y <= c.h - 1)
@@ -265,7 +296,11 @@ def average_noisy(S, t, offsets, depth_tol=0.05, normal_min=0.9):
         nw = np.where(cinf, 1.0, (cos > normal_min).astype(np.float32))
         w = (inb * dw * nw).astype(np.float32)
         # nearest pixel, never bilinear: bilinear blurs the noise into blotches that OIDN keeps as detail
-        acc += _nearest(n.temporal, x, y) * w[..., None]
+        samples.append((_nearest(n.temporal, x, y), w))
+    cols = firefly_limit(samples, firefly) if firefly else [s for s, _ in samples]
+    acc, wsum = cols[0].copy(), samples[0][1].copy()
+    for col, (_, w) in zip(cols[1:], samples[1:]):
+        acc += col * w[..., None]
         wsum += w
     return acc / wsum[..., None], wsum
 
@@ -305,12 +340,13 @@ def main():
         print(__doc__)
         sys.exit(1)
     exr_dir, out_dir = args[0], args[1]
-    opt = {"--frames": None, "--radius": "2", "--method": "B1", "--threads": "0", "--exclude-groups": ""}
+    opt = {"--frames": None, "--radius": "2", "--method": "B1", "--threads": "0", "--exclude-groups": "", "--firefly": "4"}
     for k in opt:
         if k in args:
             opt[k] = args[args.index(k) + 1]
     force, linear = "--force" in args, "--linear" in args
     radius, method = int(opt["--radius"]), opt["--method"].upper()
+    firefly = float(opt["--firefly"])
     if method not in ("B0", "B1"):
         raise SystemExit("--method must be B1 or B0")
     groups = [g for g in opt["--exclude-groups"].split(",") if g]
@@ -341,7 +377,7 @@ def main():
             # a missing file breaks the chain of vectors: keep only the offsets reachable without a gap
             offs = [o for o in offs if all(have(exr_fmt % (t + k)) for k in (range(o, 0) if o < 0 else range(1, o + 1)))]
             c = S[t]
-            avg, wsum = average_noisy(S, t, offs) if offs else (c.temporal, np.ones((c.h, c.w), np.float32))
+            avg, wsum = average_noisy(S, t, offs, firefly=firefly) if offs else (c.temporal, np.ones((c.h, c.w), np.float32))
             aux = oidn.clean_aux(c.albedo, c.normal)
             lin = oidn.denoise(avg, aux)
             for g in c.groups:                       # excluded light groups: this frame's own, denoised alone
